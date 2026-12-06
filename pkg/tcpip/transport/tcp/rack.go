@@ -89,6 +89,9 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 	// RACK.minRTT and the reorder window, and causing spurious loss detection.
 	// detectLoss already uses ackSeg.rcvdTime; this keeps update consistent.
 	rtt := ackSeg.rcvdTime.Sub(seg.xmitTime)
+	if rtt < 0 {
+		return
+	}
 
 	// If the ACK is for a retransmitted packet, do not update if it is a
 	// spurious inference which is determined by below checks:
@@ -311,7 +314,9 @@ func (rc *rackControl) updateRACKReorderWindow() {
 	//   RACK.rtt_seq = SND.NXT
 	//   RACK.reo_wnd_persist = 16
 	if rc.DSACKSeen {
-		rc.ReoWndIncr++
+		if rc.ReoWndIncr < tcpRACKRecoveryThreshold {
+			rc.ReoWndIncr++
+		}
 		rc.DSACKSeen = false
 		rc.RTTSeq = snd.SndNxt
 		rc.ReoWndPersist = tcpRACKRecoveryThreshold

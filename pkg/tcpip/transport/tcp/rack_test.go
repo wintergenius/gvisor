@@ -21,6 +21,7 @@ import (
 	"github.com/metacubex/gvisor/pkg/buffer"
 	"github.com/metacubex/gvisor/pkg/tcpip"
 	"github.com/metacubex/gvisor/pkg/tcpip/faketime"
+	"github.com/metacubex/gvisor/pkg/tcpip/header"
 	"github.com/metacubex/gvisor/pkg/tcpip/seqnum"
 	"github.com/metacubex/gvisor/pkg/tcpip/stack"
 )
@@ -456,5 +457,147 @@ func TestRACKZeroClockResolutionPreservesLossBoundary(t *testing.T) {
 
 	if got := ctx.snd.rc.detectLoss(tcpip.MonotonicTime{}); got != 1 {
 		t.Fatalf("detectLoss at zero-resolution boundary got %d losses, want 1", got)
+	}
+}
+
+func TestRACKReoWndIncrCappedAtRecoveryThreshold(t *testing.T) {
+	ctx := newRACKTestContext(faketime.NewManualClock(), 0)
+	defer ctx.cleanup()
+	ctx.snd.ep.mu.Lock()
+	defer ctx.snd.ep.mu.Unlock()
+	ctx.snd.rc.init(&ctx.snd, 100)
+	ctx.snd.rc.minRTT = 40 * time.Millisecond
+	ctx.snd.rtt.Lock()
+	ctx.snd.rtt.TCPRTTState.SRTT = 200 * time.Millisecond
+	ctx.snd.rtt.Unlock()
+
+	una := seqnum.Value(101)
+	for round := 0; round < 300; round++ {
+		ctx.snd.SndUna = una
+		ctx.snd.SndNxt = una.Add(10)
+		ctx.snd.rc.DSACKSeen = true
+		ctx.snd.rc.updateRACKReorderWindow()
+		una = ctx.snd.SndNxt
+	}
+	if got, want := ctx.snd.rc.ReoWndIncr, uint8(tcpRACKRecoveryThreshold); got != want {
+		t.Fatalf("ReoWndIncr after 300 DSACK rounds = %d, want %d", got, want)
+	}
+	if ctx.snd.rc.ReoWnd <= 0 {
+		t.Fatalf("ReoWnd collapsed to %v after repeated DSACK rounds", ctx.snd.rc.ReoWnd)
+	}
+}
+
+func TestRACKUpdateIgnoresNegativeRTT(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ctx := newRACKTestContext(clock, 0)
+	defer ctx.cleanup()
+	ctx.snd.ep.mu.Lock()
+	defer ctx.snd.ep.mu.Unlock()
+
+	clock.Advance(10 * time.Millisecond)
+	ack := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.Buffer{}, 0)
+	defer ack.DecRef()
+	// Segment transmitted after ack.rcvdTime (e.g., queued pre-emptive ACK).
+	seg := ctx.addSegment(1, clock.NowMonotonic().Add(5*time.Millisecond))
+
+	ctx.snd.rc.RTT = 20 * time.Millisecond
+	ctx.snd.rc.minRTT = 20 * time.Millisecond
+	ctx.snd.rc.update(seg, ack)
+	if got, want := ctx.snd.rc.RTT, 20*time.Millisecond; got != want {
+		t.Fatalf("RACK RTT = %v, want unchanged %v", got, want)
+	}
+	if got, want := ctx.snd.rc.minRTT, 20*time.Millisecond; got != want {
+		t.Fatalf("RACK minRTT = %v, want unchanged %v", got, want)
+	}
+}
+
+func TestWalkSACKMultipleBlocksAscending(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ctx := newRACKTestContext(clock, 0)
+	defer ctx.cleanup()
+	ctx.snd.ep.mu.Lock()
+	defer ctx.snd.ep.mu.Unlock()
+
+	ctx.snd.MaxPayloadSize = 1
+	ctx.snd.SndUna = 100
+	ctx.snd.rc.init(&ctx.snd, 99)
+
+	seg1 := ctx.addSegment(100, clock.NowMonotonic())
+	seg2 := ctx.addSegment(101, clock.NowMonotonic())
+	seg3 := ctx.addSegment(102, clock.NowMonotonic())
+	seg4 := ctx.addSegment(103, clock.NowMonotonic())
+	// Pretend seg4 was previously SACKed so FACK is 104, triggering reorder on seg2.
+	ctx.snd.rc.FACK = 104
+
+	clock.Advance(10 * time.Millisecond)
+	rcvd := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.Buffer{}, 0)
+	defer rcvd.DecRef()
+	rcvd.ackNumber = 100
+	// Two non-DSACK SACK blocks in descending wire order (lower block newly arrived,
+	// higher block carried over) — walkSACK must process BOTH blocks.
+	rcvd.parsedOptions.SACKBlocks = []header.SACKBlock{
+		{Start: 103, End: 104},
+		{Start: 101, End: 102},
+	}
+
+	ctx.snd.walkSACK(rcvd)
+	if seg1.acked || seg3.acked {
+		t.Fatalf("un-SACKed segments marked acked: seg1=%t seg3=%t", seg1.acked, seg3.acked)
+	}
+	if !seg2.acked || !seg4.acked {
+		t.Fatalf("SACKed segments missed by walkSACK: seg2.acked=%t seg4.acked=%t", seg2.acked, seg4.acked)
+	}
+	if got, want := ctx.snd.SackedOut, 2; got != want {
+		t.Fatalf("SackedOut = %d, want %d", got, want)
+	}
+	if !ctx.snd.rc.Reord {
+		t.Fatal("walkSACK failed to detect reordering on lower SACK block below FACK")
+	}
+}
+
+func TestRACKExitRecoveryNotTriggeredInOpenState(t *testing.T) {
+	ctx := newRACKTestContext(faketime.NewManualClock(), 0)
+	defer ctx.cleanup()
+	ctx.snd.ep.mu.Lock()
+	defer ctx.snd.ep.mu.Unlock()
+
+	ctx.snd.state = tcpip.Open
+	ctx.snd.FastRecovery.Last = 100
+	ctx.snd.SndUna = 200
+	ctx.snd.rc.ReoWndIncr = 3
+	ctx.snd.rc.ReoWndPersist = 16
+	ctx.snd.rc.minRTT = 40 * time.Millisecond
+	ctx.snd.rtt.Lock()
+	ctx.snd.rtt.TCPRTTState.SRTT = 100 * time.Millisecond
+	ctx.snd.rtt.Unlock()
+
+	// Emulate the Open-state guard from sender.handleRcvdSegment.
+	for i := 0; i < 32; i++ {
+		if ctx.snd.FastRecovery.Last.LessThan(ctx.snd.SndUna) {
+			wasInRecovery := ctx.snd.inRecovery()
+			ctx.snd.state = tcpip.Open
+			if wasInRecovery {
+				ctx.snd.rc.exitRecovery()
+			}
+		}
+		ctx.snd.rc.updateRACKReorderWindow()
+	}
+	if got, want := ctx.snd.rc.ReoWndIncr, uint8(3); got != want {
+		t.Fatalf("ReoWndIncr collapsed in Open state: got %d, want %d", got, want)
+	}
+	if got, want := ctx.snd.rc.ReoWndPersist, int8(16); got != want {
+		t.Fatalf("ReoWndPersist decremented in Open state: got %d, want %d", got, want)
+	}
+
+	// Now verify exiting SACKRecovery DOES decrement ReoWndPersist once.
+	ctx.snd.state = tcpip.SACKRecovery
+	wasInRecovery := ctx.snd.inRecovery()
+	ctx.snd.state = tcpip.Open
+	if wasInRecovery {
+		ctx.snd.rc.exitRecovery()
+	}
+	ctx.snd.rc.updateRACKReorderWindow()
+	if got, want := ctx.snd.rc.ReoWndPersist, int8(15); got != want {
+		t.Fatalf("ReoWndPersist after recovery exit = %d, want %d", got, want)
 	}
 }
