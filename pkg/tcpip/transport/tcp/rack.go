@@ -71,12 +71,14 @@ type rackControl struct {
 // init initializes RACK specific fields.
 func (rc *rackControl) init(snd *sender, iss seqnum.Value) {
 	rc.FACK = iss
+	rc.EndSequence = iss
+	rc.RTTSeq = iss
 	rc.ReoWndIncr = 1
 	rc.snd = snd
 }
 
 // update will update the RACK related fields when an ACK has been received.
-// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-09#section-6.2
+// See: https://www.rfc-editor.org/rfc/rfc8985.html#section-6.2
 func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 	// Compute the RTT sample against the time the ACK was received at ingress
 	// (ackSeg.rcvdTime), not the current clock. The two differ when the ACK was
@@ -90,15 +92,15 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 
 	// If the ACK is for a retransmitted packet, do not update if it is a
 	// spurious inference which is determined by below checks:
-	// 1. When Timestamping option is available, if the TSVal is less than
+	// 1. When Timestamping option is available, if the TSecr is less than
 	// the transmit time of the most recent retransmitted packet.
-	// 2. When RTT calculated for the packet is less than the smoothed RTT
+	// 2. When RTT calculated for the packet is less than the minimum RTT
 	// for the connection.
-	// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2
-	// step 2
+	// See: https://www.rfc-editor.org/rfc/rfc8985.html#section-6.2, step 2.
 	if seg.xmitCount > 1 {
 		if ackSeg.parsedOptions.TS && ackSeg.parsedOptions.TSEcr != 0 {
-			if ackSeg.parsedOptions.TSEcr < rc.snd.ep.tsVal(seg.xmitTime) {
+			retransmitTS := rc.snd.ep.tsVal(seg.xmitTime)
+			if seqnum.Value(ackSeg.parsedOptions.TSEcr).LessThan(seqnum.Value(retransmitTS)) {
 				return
 			}
 		}
@@ -294,14 +296,13 @@ func (s *sender) detectTLPRecovery(ack seqnum.Value, rcvdSeg *segment) {
 //
 // +checklocks:rc.snd.ep.mu
 func (rc *rackControl) updateRACKReorderWindow() {
-	dsackSeen := rc.DSACKSeen
 	snd := rc.snd
 
 	// React to DSACK once per round trip.
 	// If SND.UNA < RACK.rtt_seq:
 	//   RACK.dsack = false
 	if snd.SndUna.LessThan(rc.RTTSeq) {
-		dsackSeen = false
+		rc.DSACKSeen = false
 	}
 
 	// If RACK.dsack:
@@ -309,9 +310,9 @@ func (rc *rackControl) updateRACKReorderWindow() {
 	//   RACK.dsack = false
 	//   RACK.rtt_seq = SND.NXT
 	//   RACK.reo_wnd_persist = 16
-	if dsackSeen {
+	if rc.DSACKSeen {
 		rc.ReoWndIncr++
-		dsackSeen = false
+		rc.DSACKSeen = false
 		rc.RTTSeq = snd.SndNxt
 		rc.ReoWndPersist = tcpRACKRecoveryThreshold
 	} else if rc.exitedRecovery {
@@ -371,6 +372,7 @@ func (rc *rackControl) exitRecovery() {
 func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
 	var timeout time.Duration
 	numLost := 0
+	clockResolution := rc.snd.ep.stack.ClockResolution()
 	for seg := rc.snd.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
 		if rc.snd.ep.scoreboard.IsSACKED(seg.sackBlock()) {
 			continue
@@ -382,13 +384,27 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
 		}
 
 		endSeq := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
-		if seg.xmitTime.Before(rc.XmitTime) || (seg.xmitTime == rc.XmitTime && rc.EndSequence.LessThan(endSeq)) {
-			timeRemaining := seg.xmitTime.Sub(rcvTime) + rc.RTT + rc.ReoWnd
-			if timeRemaining <= 0 {
+		if seg.xmitTime.Before(rc.XmitTime) || (seg.xmitTime == rc.XmitTime && endSeq.LessThan(rc.EndSequence)) {
+			// Timestamp quantization can make two events less than one clock tick
+			// apart appear a full tick apart. Keep that uncertainty separate from
+			// the network reordering window, which RACK may intentionally reduce to
+			// zero during recovery.
+			timeRemaining := seg.xmitTime.Sub(rcvTime) + rc.RTT + rc.ReoWnd + clockResolution
+			if timeRemaining < 0 || (timeRemaining == 0 && clockResolution == 0) {
 				seg.lost = true
 				numLost++
-			} else if timeRemaining > timeout {
-				timeout = timeRemaining
+			} else {
+				// Arm the timer through the uncertainty boundary, so that a timer
+				// target re-evaluation is strictly negative and loss is declared on
+				// the first expiry. Arming only to timeRemaining would make the
+				// expiry a no-op at equality that re-arms a second timer.
+				timeWait := timeRemaining
+				if clockResolution > 0 {
+					timeWait += clockResolution
+				}
+				if timeWait > timeout {
+					timeout = timeWait
+				}
 			}
 		}
 	}
